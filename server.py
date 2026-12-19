@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 import json
 import os
 import re
@@ -11,8 +11,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import tempfile
-import cgi
-from io import BytesIO
+import shutil
 import hashlib
 import uuid
 import email.policy
@@ -70,10 +69,10 @@ GROQ_API_KEY_ENV = "GROQ_API_KEY"
 GROQ_MODEL_ENV = "GROQ_MODEL"
 OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
 OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
-DEFAULT_MODEL = "llama-3.1-8b-instant"
+DEFAULT_MODEL = "openai/gpt-oss-20b"
 GROQ_FALLBACK_MODEL_ENV = "GROQ_FALLBACK_MODEL"
 # Used when the primary model returns 429 (separate Groq quota bucket).
-DEFAULT_GROQ_FALLBACK_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_GROQ_FALLBACK_MODEL = "openai/gpt-oss-120b"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 
@@ -521,7 +520,7 @@ def _build_store() -> list[Chunk]:
                             )
                         )
         except Exception as e:
-            print(f"Error processing {path}: {e}")
+            logging.warning("Error processing local document (%s)", type(e).__name__)
 
     return chunks
 
@@ -653,7 +652,7 @@ def _token_retrieve(query: str, *, k: int = 10, block: bool = False, timeout: fl
         # Include all scored results even with lower scores
         results = [c for _, _, c in scored[:min(k, len(scored))]]
     
-    logging.debug(f"_token_retrieve: query='{query[:50]}', found={len(results)}, total_candidates={len(scored)}, k={k}")
+    logging.debug("_token_retrieve: query_len=%d, found=%d, candidates=%d, k=%d", len(query), len(results), len(scored), k)
     
     return results
 
@@ -724,8 +723,8 @@ def _embed_retrieve(
     picked.sort(key=lambda x: x[0], reverse=True)
     results = [c for _, c in picked[:k]]
     logging.debug(
-        "_embed_retrieve: query='%s', model=%s, found=%d, min_score=%.2f",
-        query[:50],
+        "_embed_retrieve: query_len=%d, model=%s, found=%d, min_score=%.2f",
+        len(query),
         _emb_model_name,
         len(results),
         min_score,
@@ -775,7 +774,7 @@ def _retrieve(
         queries.append(q0)
 
     # If query is Urdu/Roman Urdu and corpus is English-heavy, always try English variant.
-    api_key = os.environ.get(GROQ_API_KEY_ENV, "").strip()
+    api_key = "" if _env_flag("LOCAL_ONLY") else os.environ.get(GROQ_API_KEY_ENV, "").strip()
     model = os.environ.get(GROQ_MODEL_ENV, DEFAULT_MODEL).strip() or DEFAULT_MODEL
     try:
         if api_key and (_contains_arabic_script(q0) or (not _contains_arabic_script(q0) and any(w in q0.lower() for w in ("kya", "ka", "ke", "ki", "bail", "giraft", "zamanat", "dafah")))):
@@ -787,7 +786,7 @@ def _retrieve(
 
     # Execute retrieval across variants and merge
     merged: list[Chunk] = []
-    use_embed = _env_flag("RAG_USE_EMBEDDINGS", default=True)
+    use_embed = not _env_flag("LOCAL_ONLY") and _env_flag("RAG_USE_EMBEDDINGS", default=False)
     for q in queries[:2]:
         if use_embed:
             merged.extend(_embed_retrieve(q, k=max(8, k), block=block, timeout=timeout, min_score=float(min_embed_score)))
@@ -798,7 +797,7 @@ def _retrieve(
         merged.extend(_token_retrieve(q0, k=max(12, k * 2), block=block, timeout=timeout))
 
     merged = _dedupe_chunks(merged, k=max(12, k))
-    logging.debug("_retrieve(hybrid): query='%s', variants=%d, merged=%d, k=%d", q0[:50], len(queries), len(merged), k)
+    logging.debug("_retrieve(hybrid): query_len=%d, variants=%d, merged=%d, k=%d", len(q0), len(queries), len(merged), k)
     return merged[:k]
 
 
@@ -1096,7 +1095,7 @@ def _enforce_language(api_key: str, *, model: str, text: str, language: str) -> 
     has_latin = _contains_latin_letters(text)
     has_arabic = _contains_arabic_script(text)
 
-    openai_api_key = os.environ.get(OPENAI_API_KEY_ENV, "").strip()
+    openai_api_key = "" if _env_flag("LOCAL_ONLY") else os.environ.get(OPENAI_API_KEY_ENV, "").strip()
     openai_model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
 
     def _translate_with_openai(target_language: str, source_text: str) -> str:
@@ -1386,58 +1385,8 @@ def _guess_ext_from_magic(blob: bytes) -> str:
     return ""
 
 
-def _bytes_from_cgi_file_field(fileitem: Any) -> bytes:
-    """Read uploaded bytes from a cgi.FieldStorage field (file may be spooled to disk)."""
-    data = b""
-    fp = getattr(fileitem, "file", None)
-    if fp is not None:
-        try:
-            if hasattr(fp, "seek"):
-                fp.seek(0)
-        except Exception:
-            pass
-        try:
-            data = fp.read() or b""
-        except Exception:
-            data = b""
-    if not data:
-        val = getattr(fileitem, "value", None)
-        if isinstance(val, bytes):
-            data = val
-        elif isinstance(val, str):
-            data = val.encode("utf-8", errors="replace")
-    return data
-
-
-def _pick_cgi_file_field(fs: Any) -> Any | None:
-    """Find the best file field: prefer name 'file' (any case), else first part with a filename or non-empty body."""
-    try:
-        if "file" in fs:
-            return fs["file"]
-    except Exception:
-        pass
-    try:
-        for key in fs.keys():
-            if str(key).lower() == "file":
-                return fs[key]
-    except Exception:
-        pass
-    try:
-        for key in fs.keys():
-            cand = fs[key]
-            if isinstance(cand, list):
-                cand = cand[0] if cand else None
-            if cand is None:
-                continue
-            if getattr(cand, "filename", None):
-                return cand
-    except Exception:
-        pass
-    return None
-
-
-def _extract_file_email_fallback(raw: bytes, content_type: str) -> tuple[str, bytes]:
-    """Parse multipart/alternative with email.message when cgi.FieldStorage drops content (Windows/WebKit edge cases)."""
+def _extract_file_from_multipart(raw: bytes, content_type: str) -> tuple[str, bytes]:
+    """Extract the uploaded file field without relying on the removed cgi module."""
     if "multipart" not in (content_type or "").lower() or not raw:
         return "", b""
     try:
@@ -1449,42 +1398,24 @@ def _extract_file_email_fallback(raw: bytes, content_type: str) -> tuple[str, by
         msg = message_from_bytes(header + raw, policy=email.policy.default)
         if not msg.is_multipart():
             return "", b""
-        match_file = b""
-        match_name = ""
-        largest = b""
-        largest_name = ""
+
+        candidates = []
         for part in msg.walk():
-            if part.get_content_maintype() == "multipart":
+            if part.get_content_maintype() == "multipart" or part.get_content_disposition() != "form-data":
                 continue
-            cd = part.get("Content-Disposition") or ""
-            if "form-data" not in cd:
+            filename = part.get_filename()
+            payload = part.get_payload(decode=True) or b""
+            if not filename or not payload:
                 continue
-            fname = part.get_filename()
-            pl = part.get_payload(decode=True)
-            if pl is None:
-                pl = b""
-            if not isinstance(pl, bytes):
-                pl = bytes(pl)
-            disp_name = ""
-            try:
-                disp_name = part.get_param("name", header="content-disposition") or ""
-            except Exception:
-                pass
-            if str(disp_name).lower() == "file" and pl:
-                match_file = pl
-                match_name = (fname or "upload.bin").strip()
-                break
-            if fname and len(pl) > len(largest):
-                largest = pl
-                largest_name = (fname or "").strip()
-        if match_file:
-            return os.path.basename(match_name), match_file
-        if largest:
-            return os.path.basename(largest_name), largest
-        return "", b""
+            field_name = part.get_param("name", header="content-disposition") or ""
+            candidate = (os.path.basename(str(filename).strip()), payload)
+            if str(field_name).lower() == "file":
+                return candidate
+            candidates.append(candidate)
+        return max(candidates, key=lambda item: len(item[1])) if candidates else ("", b"")
     except Exception:
-        logging.exception("email multipart fallback failed")
-    return "", b""
+        logging.warning("Could not parse multipart upload (%s)", content_type.split(";", 1)[0])
+        return "", b""
 
 
 def _default_query_for_uploaded_doc(language: str) -> str:
@@ -1713,6 +1644,10 @@ def _build_general_prompt(
 
 
 class Handler(SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        # Avoid writing request paths, which can contain uploaded document names, to logs.
+        return
+
     # Safer defaults
     def end_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1783,7 +1718,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 (std lib naming)
         try:
-            logging.info("Incoming POST request: path=%s, content-length=%s", self.path, self.headers.get('Content-Length'))
+            logging.info("Incoming POST request: content-length=%s", self.headers.get('Content-Length'))
         except Exception:
             pass
 
@@ -1911,13 +1846,9 @@ class Handler(SimpleHTTPRequestHandler):
         # Read the Groq key from the process environment
         # Allow a `LOCAL_ONLY` mode to force using only local documents/fallbacks
         force_local = os.environ.get("LOCAL_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
-        if force_local:
-            api_key = os.environ.get(GROQ_API_KEY_ENV, "").strip()
-        else:
-            api_key = os.environ.get(GROQ_API_KEY_ENV, "").strip()
+        api_key = "" if force_local else os.environ.get(GROQ_API_KEY_ENV, "").strip()
         
         logging.info("Processing /api/query. query_len=%d, history_items=%d, key_present=%s", len(query), len(history), bool(api_key))
-        print(f"DEBUG: Processing /api/query. Key length in handler: {len(api_key)}")
         if not api_key and not force_local:
             if language == "ur":
                 msg = "معذرت، سرور کی ترتیب مکمل نہیں ہے۔ براہِ کرم ایڈمن سے رابطہ کریں۔"
@@ -1933,7 +1864,6 @@ class Handler(SimpleHTTPRequestHandler):
                     "urdu_answer": "",
                     "language_used": language,
                     "server_version": "lang_v3",
-                    "server_file": str(Path(__file__).resolve()),
                     "citations": [],
                 },
             )
@@ -2012,13 +1942,12 @@ class Handler(SimpleHTTPRequestHandler):
                                             "urdu_answer": "",
                                             "language_used": language,
                                             "server_version": "lang_v3",
-                                            "server_file": str(Path(__file__).resolve()),
-                                            "citations": [],
+                                                        "citations": [],
                                         },
                                     )
                                     return
                             except Exception:
-                                logging.exception("Failed to extract text from uploaded document: %s", doc_rel)
+                                logging.exception("Failed to extract uploaded document text")
                                 self._send_json(
                                     200,
                                     {
@@ -2026,8 +1955,7 @@ class Handler(SimpleHTTPRequestHandler):
                                         "urdu_answer": "",
                                         "language_used": language,
                                         "server_version": "lang_v3",
-                                        "server_file": str(Path(__file__).resolve()),
-                                        "citations": [],
+                                                "citations": [],
                                     },
                                 )
                                 return
@@ -2054,7 +1982,21 @@ class Handler(SimpleHTTPRequestHandler):
                     logging.debug("Context retrieved: %d chunks", len(ctx))
                 if ctx:
                     labels = [f"{ch.source}:{ch.page}" if ch.page is not None else ch.source for ch in ctx]
-                    logging.debug("Context labels: %s", ", ".join(labels))
+                    logging.debug("Context labels: %d documents", len(labels))
+
+                if not ctx and force_local:
+                    message = _no_answer_message(language, has_uploaded_document=has_uploaded_document)
+                    self._send_json(
+                        200,
+                        {
+                            "answer": message,
+                            "urdu_answer": message if language == "ur" else "",
+                            "language_used": language,
+                            "server_version": "lang_v3",
+                            "citations": [],
+                        },
+                    )
+                    return
 
                 if not ctx:
                     logging.info("No local context found for original query; attempting English-translated retrieval fallback")
@@ -2064,7 +2006,7 @@ class Handler(SimpleHTTPRequestHandler):
                         english_q = _enforce_language(api_key, model=model, text=query, language="en")
                         if english_q and english_q.strip() and english_q.strip().lower() != query.strip().lower():
                             tried_english = True
-                            logging.debug("Translated query for retrieval: %s", english_q[:200])
+                            logging.debug("Translated retrieval query length: %d", len(english_q))
                             ctx2 = _retrieve(english_q, k=6, block=True, timeout=5.0)
                             if ctx2:
                                 ctx = ctx2
@@ -2083,8 +2025,7 @@ class Handler(SimpleHTTPRequestHandler):
                                     "urdu_answer": "",
                                     "language_used": language,
                                     "server_version": "lang_v3",
-                                    "server_file": str(Path(__file__).resolve()),
-                                    "citations": [],
+                                        "citations": [],
                                 },
                             )
                             return
@@ -2107,7 +2048,6 @@ class Handler(SimpleHTTPRequestHandler):
                                 "urdu_answer": formatted if language == "ur" else "",
                                 "language_used": language,
                                 "server_version": "lang_v3",
-                                "server_file": str(Path(__file__).resolve()),
                                 "citations": [],
                             },
                         )
@@ -2117,6 +2057,28 @@ class Handler(SimpleHTTPRequestHandler):
                 logging.debug("Built prompt: messages=%d citations=%d", len(messages), len(citations))
 
                 direct_answer = _fallback_answer_from_context(query, ctx, language)
+
+                if force_local:
+                    local_answer = direct_answer or _no_answer_message(
+                        language, has_uploaded_document=has_uploaded_document
+                    )
+                    local_answer = _localize_text(
+                        api_key, model=model, text=local_answer, language=language
+                    )
+                    local_answer = format_friendly_response(local_answer, language)
+                    local_answer = add_call_to_action(local_answer, language)
+                    local_answer = format_with_citations(local_answer, citations, language)
+                    self._send_json(
+                        200,
+                        {
+                            "answer": local_answer,
+                            "urdu_answer": local_answer if language == "ur" else "",
+                            "language_used": language,
+                            "server_version": "lang_v3",
+                            "citations": citations,
+                        },
+                    )
+                    return
 
                 # Quick reachability check to avoid long blocking Groq calls when network is down.
                 if not _groq_reachable(timeout=2):
@@ -2131,7 +2093,6 @@ class Handler(SimpleHTTPRequestHandler):
                                 "urdu_answer": "",
                                 "language_used": language,
                                 "server_version": "lang_v3",
-                                "server_file": str(Path(__file__).resolve()),
                                 "citations": citations,
                             },
                         )
@@ -2145,7 +2106,6 @@ class Handler(SimpleHTTPRequestHandler):
                                 "urdu_answer": "",
                                 "language_used": language,
                                 "server_version": "lang_v3",
-                                "server_file": str(Path(__file__).resolve()),
                                 "citations": [],
                             },
                         )
@@ -2190,7 +2150,6 @@ class Handler(SimpleHTTPRequestHandler):
                                 "urdu_answer": localized_fb if language == "ur" else "",
                                 "language_used": language,
                                 "server_version": "lang_v3",
-                                "server_file": str(Path(__file__).resolve()),
                                 "citations": citations,
                             },
                         )
@@ -2268,7 +2227,6 @@ class Handler(SimpleHTTPRequestHandler):
                             "urdu_answer": "",
                             "language_used": language,
                             "server_version": "lang_v3",
-                            "server_file": str(Path(__file__).resolve()),
                             "citations": [],
                         },
                     )
@@ -2283,7 +2241,6 @@ class Handler(SimpleHTTPRequestHandler):
                     "urdu_answer": "",
                     "language_used": language,
                     "server_version": "lang_v3",
-                    "server_file": str(Path(__file__).resolve()),
                     "citations": [],
                 },
             )
@@ -2297,7 +2254,6 @@ class Handler(SimpleHTTPRequestHandler):
                     "urdu_answer": "",
                     "language_used": language,
                     "server_version": "lang_v3",
-                    "server_file": str(Path(__file__).resolve()),
                     "citations": [],
                 },
             )
@@ -2389,7 +2345,6 @@ class Handler(SimpleHTTPRequestHandler):
                 "urdu_answer": urdu_answer_field,
                 "language_used": language,
                 "server_version": "lang_v3",
-                "server_file": str(Path(__file__).resolve()),
                 "citations": citations,
             },
         )
@@ -2462,37 +2417,12 @@ class Handler(SimpleHTTPRequestHandler):
             return
 
         content_type = self.headers.get("Content-Type", "") or ""
-        try:
-            # Provide CONTENT_LENGTH so cgi.FieldStorage can parse BytesIO reliably
-            env = {
-                "REQUEST_METHOD": "POST",
-                "CONTENT_TYPE": content_type,
-                "CONTENT_LENGTH": str(len(raw)),
-                "QUERY_STRING": "",
-            }
-            logging.debug("Parsing multipart upload: content_type=%s, raw_len=%d", content_type, len(raw))
-            fs = cgi.FieldStorage(fp=BytesIO(raw), environ=env, keep_blank_values=True)
-        except Exception:
-            logging.exception("Failed to parse multipart upload")
-            self._send_json(400, {"error": "invalid_multipart"})
-            return
-
-        fileitem = None
-        if isinstance(fs, dict) and "file" in fs:
-            fileitem = fs["file"]
-        else:
-            # If the upload used a single unnamed file, FieldStorage may be the file itself
-            try:
-                if hasattr(fs, "filename") and fs.filename:
-                    fileitem = fs
-            except Exception:
-                fileitem = None
-
-        if not fileitem or not getattr(fileitem, "filename", None):
+        filename, blob = _extract_file_from_multipart(raw, content_type)
+        if not filename or not blob:
             self._send_json(400, {"error": "missing_file"})
             return
 
-        filename = os.path.basename(fileitem.filename or "avatar")
+        filename = os.path.basename(filename or "avatar")
         ext = os.path.splitext(filename)[1].lower()
         if ext not in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
             self._send_json(400, {"error": "invalid_file_type"})
@@ -2511,7 +2441,7 @@ class Handler(SimpleHTTPRequestHandler):
 
         try:
             with open(out_path, "wb") as fh:
-                fh.write(fileitem.file.read())
+                fh.write(blob)
         except Exception:
             logging.exception("Failed to save uploaded avatar")
             self._send_json(500, {"error": "save_failed"})
@@ -2522,7 +2452,7 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception:
             size = None
 
-        logging.info("Saved uploaded avatar: %s size=%s", out_path, size)
+        logging.info("Saved uploaded avatar: size=%s", size)
 
         url = "/" + str(out_path.relative_to(WORKDIR)).replace("\\", "/")
         self._send_json(200, {"url": url})
@@ -2537,59 +2467,20 @@ class Handler(SimpleHTTPRequestHandler):
             return
 
         content_type = self.headers.get("Content-Type", "") or ""
-        try:
-            env = {
-                "REQUEST_METHOD": "POST",
-                "CONTENT_TYPE": content_type,
-                "CONTENT_LENGTH": str(len(raw)),
-                "QUERY_STRING": "",
-            }
-            logging.debug("Parsing multipart upload: content_type=%s, raw_len=%d", content_type, len(raw))
-            fs = cgi.FieldStorage(fp=BytesIO(raw), environ=env, keep_blank_values=True)
-        except Exception:
-            logging.exception("Failed to parse multipart upload")
-            self._send_json(400, {"error": "invalid_multipart"})
-            return
-
-        try:
-            fs_keys = list(fs.keys())
-        except Exception:
-            fs_keys = []
-
-        fileitem = _pick_cgi_file_field(fs)
-        if isinstance(fileitem, list) and fileitem:
-            fileitem = fileitem[0]
-
-        blob = b""
-        original_name = ""
-        if fileitem is not None:
-            original_name = (getattr(fileitem, "filename", None) or "").strip()
-            blob = _bytes_from_cgi_file_field(fileitem)
-
-        if not blob:
-            fb_name, fb_blob = _extract_file_email_fallback(raw, content_type)
-            if fb_blob:
-                blob = fb_blob
-                original_name = original_name or fb_name
-
-        if not blob:
-            logging.warning(
-                "upload_doc: empty payload after parse keys=%s raw_len=%d",
-                fs_keys,
-                len(raw),
-            )
+        original_name, blob = _extract_file_from_multipart(raw, content_type)
+        if not original_name or not blob:
             self._send_json(
                 400,
                 {
                     "error": "missing_file",
-                    "message": "No file data was received. Please attach the document again or try a smaller PDF.",
+                    "message": "No file data was received. Please attach the document again or try a smaller file.",
                 },
             )
             return
 
         filename = os.path.basename(original_name) if original_name else "upload.bin"
         ext = os.path.splitext(filename)[1].lower()
-        if ext not in (".pdf", ".docx", ".txt", ".doc"):
+        if ext not in (".pdf", ".docx", ".txt"):
             magic = _guess_ext_from_magic(blob[:4096])
             if magic:
                 ext = magic
@@ -2598,7 +2489,7 @@ class Handler(SimpleHTTPRequestHandler):
             else:
                 self._send_json(
                     400,
-                    {"error": "invalid_file_type", "message": "Supported: PDF, DOCX, TXT, DOC"},
+                    {"error": "invalid_file_type", "message": "Supported: PDF, DOCX, TXT"},
                 )
                 return
 
@@ -2627,7 +2518,7 @@ class Handler(SimpleHTTPRequestHandler):
             sz = out_path.stat().st_size
         except Exception:
             sz = None
-        logging.info("Saved uploaded document: %s size=%s bytes=%d", out_path, sz, len(blob))
+        logging.info("Saved uploaded document: size=%s bytes=%d", sz, len(blob))
 
         url = "/" + str(out_path.relative_to(WORKDIR)).replace("\\", "/")
         self._send_json(200, {"url": url, "filename": safe_base})
@@ -2675,9 +2566,22 @@ class Handler(SimpleHTTPRequestHandler):
             self._send_json(409, {"error": "email_exists"})
             return
 
-        pw_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
+        password_salt = os.urandom(16)
+        password_iterations = 600_000
+        pw_hash = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), password_salt, password_iterations
+        ).hex()
         user_id = f"user_{uuid.uuid4().hex[:8]}"
-        record = {"id": user_id, "name": name, "email": email, "password_hash": pw_hash, "avatar": avatar}
+        record = {
+            "id": user_id,
+            "name": name,
+            "email": email,
+            "password_hash": pw_hash,
+            "password_salt": password_salt.hex(),
+            "password_iterations": password_iterations,
+            "password_algorithm": "pbkdf2_sha256",
+            "avatar": avatar,
+        }
         users.append(record)
 
         try:
@@ -2722,8 +2626,12 @@ class Handler(SimpleHTTPRequestHandler):
             self._send_json(400, {"error": "Missing text"})
             return
 
+        if _env_flag("LOCAL_ONLY"):
+            self._send_json(503, {"error": "tts_disabled_local_only"})
+            return
+
         voice_id = payload.get("voice_id") or os.environ.get("ELEVEN_VOICE_ID")
-        api_key = payload.get("api_key") or os.environ.get("ELEVEN_API_KEY") or ""
+        api_key = os.environ.get("ELEVEN_API_KEY", "")
         model = payload.get("model") or "eleven_multilingual_v2"
         try:
             max_chars = int(payload.get("max_chars", 3500))
@@ -2804,9 +2712,7 @@ class Handler(SimpleHTTPRequestHandler):
                 self._send_json(500, {"error": "tts_stream_failed", "detail": str(e)})
                 return
         finally:
-            # Optionally keep tmpdir for debugging; to auto-clean uncomment below.
-            # import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
-            pass
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     def _send_json(self, status: int, obj: dict) -> None:
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -2819,8 +2725,8 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main() -> None:
-    # Bind to all interfaces so localhost and other loopback mappings work
-    host = "0.0.0.0"
+    # Keep the unauthenticated research prototype local unless explicitly configured.
+    host = os.environ.get("HOST", "127.0.0.1").strip() or "127.0.0.1"
     port = int(os.environ.get("PORT", "5510"))
 
     httpd = ThreadingHTTPServer((host, port), Handler)
@@ -2847,7 +2753,7 @@ def main() -> None:
     # Warm embedding index (optional) in the background so first Urdu query is fast.
     def _warm_embeddings() -> None:
         try:
-            if _env_flag("RAG_USE_EMBEDDINGS", default=True):
+            if not _env_flag("LOCAL_ONLY") and _env_flag("RAG_USE_EMBEDDINGS", default=False):
                 _start_embedding_build_if_needed()
         except Exception:
             logging.exception("Embedding warmup failed")
@@ -2856,13 +2762,12 @@ def main() -> None:
 
     # Check keys on startup
     env_key = os.environ.get(GROQ_API_KEY_ENV, "").strip()
-    api_key = env_key
     model = os.environ.get(GROQ_MODEL_ENV, DEFAULT_MODEL).strip() or DEFAULT_MODEL
-    
+
     if env_key:
-        print(f"Groq key: used from Environment (len={len(env_key)}), model={model}")
+        print(f"Groq key: configured; model={model}")
     else:
-        print("Groq key: MISSING (set GROQ_API_KEY in the environment)")
+        print("Groq key: not configured (set GROQ_API_KEY in the environment)")
 
     print(f"Serving on http://{host}:{port}/ (CTRL+C to stop)")
     try:

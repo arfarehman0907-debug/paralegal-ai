@@ -1,6 +1,6 @@
 # Offline Whisper Speech-to-Text (STT)
 
-A senior-engineered, fully offline transcription system using OpenAI Whisper and Streamlit.
+A local transcription prototype using OpenAI Whisper and Streamlit. The first run may download Whisper model weights; transcription runs on your machine once they are available.
 
 ## Installation
 

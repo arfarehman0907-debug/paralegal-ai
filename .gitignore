@@ -12,3 +12,6 @@ data/*
 !data/README.md
 user_data/
 *.mp3
+whisper_api/uploads/
+whisper_api/transcripts/
+whisper_api/segments/

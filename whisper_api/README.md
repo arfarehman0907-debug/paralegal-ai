@@ -1,7 +1,7 @@
 Offline Whisper Integration (FastAPI)
 =====================================
 
-This directory provides a production-quality, fully-offline integration of OpenAI Whisper into a Python backend (FastAPI) with a small frontend demo.
+This directory provides an optional local transcription prototype using OpenAI Whisper, FastAPI, and a small frontend demo.
 
 Features
 - File upload (mp3/wav/m4a/ogg/flac)
@@ -49,9 +49,11 @@ Note: If you have an NVIDIA GPU and want GPU acceleration, install a CUDA-enable
 
 Running the service
 ```bash
-uvicorn main:app --host 0.0.0.0 --port 8000
+uvicorn main:app --host 127.0.0.1 --port 8000
 # Then open http://127.0.0.1:8000/ (demo UI)
 ```
+
+The service binds to loopback and permits only the local app/demo origins by default. Set `WHISPER_CORS_ORIGINS` to a comma-separated list if you use a different local origin. The API has no authentication; do not expose it to a network or the public internet. Whisper may download model weights on first run; transcription uses the local model after that download.
 
 API endpoints
 - POST /transcribe

@@ -10,7 +10,7 @@ Design notes:
 - Uses a background thread for asynchronous transcription jobs.
 - Model is loaded once at startup and reused.
 
-Run: uvicorn main:app --host 0.0.0.0 --port 8000
+Run: uvicorn main:app --host 127.0.0.1 --port 8000
 """
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
@@ -52,11 +52,19 @@ jobs: Dict[str, Dict[str, Any]] = {}
 
 # ------------------ App Setup ------------------
 app = FastAPI(title="Offline Whisper Transcription API")
+allowed_origins = [
+    origin.strip()
+    for origin in os.environ.get(
+        "WHISPER_CORS_ORIGINS",
+        "http://127.0.0.1:5510,http://localhost:5510,http://127.0.0.1:8000,http://localhost:8000",
+    ).split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
 # Serve a tiny demo UI
